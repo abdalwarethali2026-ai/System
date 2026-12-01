@@ -54,7 +54,7 @@ class _HomePageState extends State<HomePage> {
           _tile(Icons.people_alt,'العملاء والموردون','إدارة الأطراف وأرقام التواصل',()=>openModule('parties')),
           _tile(Icons.point_of_sale,'الصناديق','تعريف الصناديق والعملات',()=>openModule('cashboxes')),
           _tile(Icons.menu_book,'القيود اليومية','قيد مزدوج والتحقق من توازن المدين والدائن',()=>openModule('journals')),
-          _tile(Icons.currency_exchange,'العملات','العملة الأساسية والعملات الإضافية — قيد التطوير',()=>notice('إدارة العملات المتعددة وأسعار الصرف ضمن المرحلة التالية')),
+          _tile(Icons.currency_exchange,'العملات','إدارة العملات وأسعار الصرف',()=>Navigator.push(context,MaterialPageRoute(builder:(_)=>CurrencyPage(company:selected!)))),
           _tile(Icons.inventory_2,'المخزون','الأصناف والمستودعات — قيد التطوير',()=>notice('وحدة المخزون ستضاف بعد اختبار الأساس المحاسبي')),
           _tile(Icons.shopping_cart,'المبيعات والمشتريات','الفواتير والمردودات — قيد التطوير',()=>notice('وحدتا المبيعات والمشتريات ضمن المرحلة التالية')),
         ],
@@ -64,6 +64,216 @@ class _HomePageState extends State<HomePage> {
   Widget _tile(IconData icon,String title,String sub,VoidCallback tap)=>Card(child:ListTile(leading:CircleAvatar(child:Icon(icon)),title:Text(title,style:const TextStyle(fontWeight:FontWeight.bold)),subtitle:Text(sub),trailing:const Icon(Icons.chevron_left),onTap:tap));
   void notice(String s)=>showDialog(context:context,builder:(c)=>AlertDialog(content:Text(s),actions:[TextButton(onPressed:()=>Navigator.pop(c),child:const Text('حسناً'))]));
   void openModule(String key){Navigator.push(context,MaterialPageRoute(builder:(_)=>ModulePage(company:selected!,module:key)));}
+}
+
+
+class CurrencyPage extends StatefulWidget {
+  final Map<String, Object?> company;
+  const CurrencyPage({super.key, required this.company});
+
+  @override
+  State<CurrencyPage> createState() => _CurrencyPageState();
+}
+
+class _CurrencyPageState extends State<CurrencyPage> {
+  List<Map<String, Object?>> currencies = [];
+  bool busy = true;
+
+  int get cid => widget.company['id'] as int;
+  String get base => (widget.company['base_currency'] as String).toUpperCase();
+
+  @override
+  void initState() {
+    super.initState();
+    refresh();
+  }
+
+  Future<void> refresh() async {
+    final rows = await AppDatabase.instance.getRows('currencies', cid);
+    if (!mounted) return;
+    setState(() {
+      currencies = rows;
+      busy = false;
+    });
+  }
+
+  Future<void> addCurrency() async {
+    final code = TextEditingController();
+    final name = TextEditingController();
+    final decimals = TextEditingController(text: '2');
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('إضافة عملة'),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(controller: code, decoration: const InputDecoration(labelText: 'رمز العملة مثل USD')),
+              TextField(controller: name, decoration: const InputDecoration(labelText: 'اسم العملة')),
+              TextField(controller: decimals, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'الخانات العشرية')),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('إلغاء')),
+          FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('حفظ')),
+        ],
+      ),
+    );
+
+    if (ok == true) {
+      try {
+        await AppDatabase.instance.addCurrency(
+          companyId: cid,
+          code: code.text,
+          name: name.text,
+          decimalPlaces: int.parse(decimals.text),
+        );
+        await refresh();
+      } catch (e) {
+        showMessage(e.toString());
+      }
+    }
+
+    code.dispose();
+    name.dispose();
+    decimals.dispose();
+  }
+
+  Future<void> addRate() async {
+    final foreign = currencies.where((e) => e['code'] != base).toList();
+    if (foreign.isEmpty) {
+      showMessage('أضف عملة أجنبية أولاً.');
+      return;
+    }
+
+    String selectedCode = foreign.first['code'] as String;
+    final rate = TextEditingController();
+    final date = TextEditingController(text: DateFormat('yyyy-MM-dd').format(DateTime.now()));
+
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (c) => StatefulBuilder(
+        builder: (c, setDialog) => AlertDialog(
+          title: const Text('تسجيل سعر صرف'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              DropdownButtonFormField<String>(
+                value: selectedCode,
+                decoration: const InputDecoration(labelText: 'العملة الأجنبية'),
+                items: foreign.map((e) => DropdownMenuItem(
+                  value: e['code'] as String,
+                  child: Text('${e['code']} - ${e['name']}'),
+                )).toList(),
+                onChanged: (v) => setDialog(() => selectedCode = v!),
+              ),
+              TextField(
+                controller: rate,
+                keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                decoration: InputDecoration(labelText: 'كم ${base} مقابل وحدة واحدة؟'),
+              ),
+              TextField(
+                controller: date,
+                decoration: const InputDecoration(labelText: 'تاريخ السريان YYYY-MM-DD'),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(c, false), child: const Text('إلغاء')),
+            FilledButton(onPressed: () => Navigator.pop(c, true), child: const Text('حفظ السعر')),
+          ],
+        ),
+      ),
+    );
+
+    if (ok == true) {
+      try {
+        final value = double.parse(rate.text);
+        final parsedDate = DateTime.parse(date.text);
+        if (parsedDate.toIso8601String().substring(0, 10) != date.text) {
+          throw Exception('صيغة التاريخ يجب أن تكون YYYY-MM-DD');
+        }
+
+        await AppDatabase.instance.saveExchangeRate(
+          companyId: cid,
+          currencyCode: selectedCode,
+          rate: value,
+          effectiveDate: date.text,
+        );
+        showMessage('تم حفظ سعر الصرف.');
+      } catch (e) {
+        showMessage(e.toString());
+      }
+    }
+
+    rate.dispose();
+    date.dispose();
+  }
+
+  void showMessage(String message) {
+    if (!mounted) return;
+    showDialog(
+      context: context,
+      builder: (c) => AlertDialog(
+        content: Text(message),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(c), child: const Text('حسناً')),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Directionality(
+      textDirection: ui.TextDirection.rtl,
+      child: Scaffold(
+        appBar: AppBar(
+          title: const Text('إدارة العملات وأسعار الصرف'),
+          actions: [
+            IconButton(onPressed: refresh, icon: const Icon(Icons.refresh)),
+          ],
+        ),
+        floatingActionButton: FloatingActionButton.extended(
+          onPressed: addCurrency,
+          icon: const Icon(Icons.add),
+          label: const Text('إضافة عملة'),
+        ),
+        body: busy
+            ? const Center(child: CircularProgressIndicator())
+            : ListView(
+                padding: const EdgeInsets.all(16),
+                children: [
+                  Card(
+                    child: ListTile(
+                      leading: const Icon(Icons.account_balance),
+                      title: const Text('العملة الأساسية'),
+                      subtitle: Text(base),
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  FilledButton.icon(
+                    onPressed: addRate,
+                    icon: const Icon(Icons.currency_exchange),
+                    label: const Text('تسجيل سعر صرف'),
+                  ),
+                  const SizedBox(height: 12),
+                  const Text('العملات المسجلة', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+                  ...currencies.map((e) => Card(
+                    child: ListTile(
+                      leading: const Icon(Icons.monetization_on),
+                      title: Text('${e['code']} — ${e['name']}'),
+                      subtitle: Text(e['code'] == base ? 'عملة أساسية' : 'عملة أجنبية • الخانات العشرية: ${e['decimal_places']}'),
+                    ),
+                  )),
+                ],
+              ),
+      ),
+    );
+  }
 }
 
 class ModulePage extends StatefulWidget {

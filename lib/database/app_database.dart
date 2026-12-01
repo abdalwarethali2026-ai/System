@@ -6,7 +6,7 @@ class AppDatabase {
   static final AppDatabase instance = AppDatabase._();
 
   static const _databaseName = 'smart_accountant.db';
-  static const _databaseVersion = 2;
+  static const _databaseVersion = 3;
 
   Database? _db;
 
@@ -26,6 +26,20 @@ class AppDatabase {
           await db.execute('CREATE INDEX IF NOT EXISTS idx_parties_company ON parties(company_id)');
           await db.execute('CREATE INDEX IF NOT EXISTS idx_cashboxes_company ON cashboxes(company_id)');
           await db.execute('CREATE INDEX IF NOT EXISTS idx_journal_status ON journal_entries(company_id, status)');
+        }
+        if (oldVersion < 3) {
+          await db.execute('''
+            CREATE TABLE exchange_rates (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              company_id INTEGER NOT NULL,
+              currency_code TEXT NOT NULL,
+              rate REAL NOT NULL CHECK(rate > 0),
+              effective_date TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              UNIQUE(company_id, currency_code, effective_date),
+              FOREIGN KEY(company_id) REFERENCES companies(id) ON DELETE CASCADE
+            )
+          ''');
         }
       },
     );
@@ -67,6 +81,19 @@ class AppDatabase {
         decimal_places INTEGER NOT NULL DEFAULT 2,
         is_base INTEGER NOT NULL DEFAULT 0,
         UNIQUE(company_id, code),
+        FOREIGN KEY(company_id) REFERENCES companies(id) ON DELETE CASCADE
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE exchange_rates (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        company_id INTEGER NOT NULL,
+        currency_code TEXT NOT NULL,
+        rate REAL NOT NULL CHECK(rate > 0),
+        effective_date TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE(company_id, currency_code, effective_date),
         FOREIGN KEY(company_id) REFERENCES companies(id) ON DELETE CASCADE
       )
     ''');
@@ -236,6 +263,51 @@ class AppDatabase {
     });
   }
 
+
+  Future<int> addCurrency({
+    required int companyId,
+    required String code,
+    required String name,
+    int decimalPlaces = 2,
+  }) async {
+    final currencyCode = code.trim().toUpperCase();
+    final currencyName = name.trim();
+
+    if (currencyCode.isEmpty || currencyName.isEmpty) {
+      throw Exception('أدخل رمز العملة واسمها');
+    }
+    if (decimalPlaces < 0 || decimalPlaces > 6) {
+      throw Exception('عدد الخانات العشرية غير صحيح');
+    }
+
+    final db = await database;
+    final company = await db.query(
+      'companies',
+      columns: ['id'],
+      where: 'id = ?',
+      whereArgs: [companyId],
+      limit: 1,
+    );
+    if (company.isEmpty) throw Exception('الشركة غير موجودة');
+
+    final existing = await db.query(
+      'currencies',
+      columns: ['id'],
+      where: 'company_id = ? AND code = ?',
+      whereArgs: [companyId, currencyCode],
+      limit: 1,
+    );
+    if (existing.isNotEmpty) throw Exception('العملة مسجلة مسبقاً');
+
+    return db.insert('currencies', {
+      'company_id': companyId,
+      'code': currencyCode,
+      'name': currencyName,
+      'decimal_places': decimalPlaces,
+      'is_base': 0,
+    });
+  }
+
   Future<List<Map<String, Object?>>> getCompanies() async {
     final db = await database;
     return db.query(
@@ -273,31 +345,243 @@ class AppDatabase {
     return db.insert('cashboxes', {'company_id': companyId, 'name': name, 'currency_code': currency, 'opening_balance': 0, 'is_active': 1});
   }
 
-  Future<int> createJournal({required int companyId, required String date, required String description, required List<Map<String, Object?>> lines}) async {
-    if (lines.length < 2) throw Exception('القيد يجب أن يحتوي على سطرين على الأقل');
-    double debit = 0, credit = 0;
-    for (final line in lines) {
-      final d = (line['debit'] as num?)?.toDouble() ?? 0;
-      final c = (line['credit'] as num?)?.toDouble() ?? 0;
-      if (d < 0 || c < 0 || (d > 0 && c > 0) || (d == 0 && c == 0)) throw Exception('تحقق من مبالغ المدين والدائن');
-      debit += d; credit += c;
+
+  Future<int> saveExchangeRate({
+    required int companyId,
+    required String currencyCode,
+    required double rate,
+    required String effectiveDate,
+  }) async {
+    if (rate <= 0) {
+      throw Exception('سعر الصرف يجب أن يكون أكبر من صفر');
     }
-    if ((debit - credit).abs() > 0.000001) throw Exception('القيد غير متوازن: المدين $debit والدائن $credit');
+
     final db = await database;
+    final code = currencyCode.trim().toUpperCase();
+
+    final company = await db.query(
+      'companies',
+      columns: ['base_currency'],
+      where: 'id = ?',
+      whereArgs: [companyId],
+      limit: 1,
+    );
+    if (company.isEmpty) throw Exception('الشركة غير موجودة');
+
+    if (code == company.first['base_currency']) {
+      if (rate != 1) throw Exception('سعر العملة الأساسية يجب أن يساوي 1');
+      return 0;
+    }
+
+    final currency = await db.query(
+      'currencies',
+      columns: ['id'],
+      where: 'company_id = ? AND code = ?',
+      whereArgs: [companyId, code],
+      limit: 1,
+    );
+    if (currency.isEmpty) throw Exception('العملة غير معرفة لهذه الشركة');
+
+    return db.insert(
+      'exchange_rates',
+      {
+        'company_id': companyId,
+        'currency_code': code,
+        'rate': rate,
+        'effective_date': effectiveDate,
+        'created_at': DateTime.now().toIso8601String(),
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  Future<double> getExchangeRate({
+    required int companyId,
+    required String currencyCode,
+    required String date,
+  }) async {
+    final db = await database;
+    final code = currencyCode.trim().toUpperCase();
+
+    final company = await db.query(
+      'companies',
+      columns: ['base_currency'],
+      where: 'id = ?',
+      whereArgs: [companyId],
+      limit: 1,
+    );
+    if (company.isEmpty) throw Exception('الشركة غير موجودة');
+
+    if (code == company.first['base_currency']) return 1;
+
+    final rows = await db.query(
+      'exchange_rates',
+      columns: ['rate'],
+      where: 'company_id = ? AND currency_code = ? AND effective_date <= ?',
+      whereArgs: [companyId, code, date],
+      orderBy: 'effective_date DESC, id DESC',
+      limit: 1,
+    );
+
+    if (rows.isEmpty) {
+      throw Exception('لا يوجد سعر صرف مسجل للعملة $code بتاريخ $date');
+    }
+
+    return (rows.first['rate'] as num).toDouble();
+  }
+
+  Future<int> createJournal({
+    required int companyId,
+    required String date,
+    required String description,
+    required List<Map<String, Object?>> lines,
+  }) async {
+    if (lines.length < 2) {
+      throw Exception('القيد يجب أن يحتوي على سطرين على الأقل');
+    }
+
+    final db = await database;
+
     return db.transaction((txn) async {
-      final count = Sqflite.firstIntValue(await txn.rawQuery('SELECT COUNT(*) FROM journal_entries WHERE company_id = ?', [companyId])) ?? 0;
-      final entryNo = 'JV-${(count + 1).toString().padLeft(6, '0')}';
-      final entryId = await txn.insert('journal_entries', {'company_id': companyId, 'entry_no': entryNo, 'entry_date': date, 'description': description, 'status': 'posted', 'created_at': DateTime.now().toIso8601String()});
+      final companies = await txn.query(
+        'companies',
+        columns: ['base_currency'],
+        where: 'id = ?',
+        whereArgs: [companyId],
+        limit: 1,
+      );
+
+      if (companies.isEmpty) throw Exception('الشركة غير موجودة');
+
+      final baseCurrency =
+          (companies.first['base_currency'] as String).toUpperCase();
+
+      double totalDebitBase = 0;
+      double totalCreditBase = 0;
+      final preparedLines = <Map<String, Object?>>[];
+
       for (final line in lines) {
-        await txn.insert('journal_lines', {
-          'journal_entry_id': entryId, 'account_id': line['account_id'],
-          'currency_code': line['currency_code'], 'exchange_rate': line['exchange_rate'] ?? 1,
-          'debit': line['debit'] ?? 0, 'credit': line['credit'] ?? 0,
-          'debit_base': line['debit'] ?? 0, 'credit_base': line['credit'] ?? 0,
+        final accountId = line['account_id'];
+        final currencyCode =
+            (line['currency_code'] as String?)?.trim().toUpperCase();
+
+        final debit = (line['debit'] as num?)?.toDouble() ?? 0;
+        final credit = (line['credit'] as num?)?.toDouble() ?? 0;
+
+        if (accountId == null || currencyCode == null || currencyCode.isEmpty) {
+          throw Exception('بيانات الحساب أو العملة ناقصة');
+        }
+
+        if (debit < 0 || credit < 0 ||
+            (debit > 0 && credit > 0) ||
+            (debit == 0 && credit == 0)) {
+          throw Exception('تحقق من مبالغ المدين والدائن');
+        }
+
+        final accounts = await txn.query(
+          'accounts',
+          columns: ['id'],
+          where: 'id = ? AND company_id = ? AND is_active = 1 AND is_postable = 1',
+          whereArgs: [accountId, companyId],
+          limit: 1,
+        );
+
+        if (accounts.isEmpty) {
+          throw Exception('الحساب غير موجود أو غير نشط أو غير قابل للترحيل');
+        }
+
+        final currencies = await txn.query(
+          'currencies',
+          columns: ['id'],
+          where: 'company_id = ? AND code = ?',
+          whereArgs: [companyId, currencyCode],
+          limit: 1,
+        );
+
+        if (currencies.isEmpty) {
+          throw Exception('العملة $currencyCode غير معرفة لهذه الشركة');
+        }
+
+        double rate = 1;
+
+        if (currencyCode != baseCurrency) {
+          final rates = await txn.query(
+            'exchange_rates',
+            columns: ['rate'],
+            where: 'company_id = ? AND currency_code = ? AND effective_date <= ?',
+            whereArgs: [companyId, currencyCode, date],
+            orderBy: 'effective_date DESC, id DESC',
+            limit: 1,
+          );
+
+          if (rates.isEmpty) {
+            throw Exception('لا يوجد سعر صرف للعملة $currencyCode بتاريخ $date');
+          }
+
+          rate = (rates.first['rate'] as num).toDouble();
+          if (rate <= 0) throw Exception('سعر الصرف غير صحيح');
+        }
+
+        final debitBase = debit * rate;
+        final creditBase = credit * rate;
+
+        totalDebitBase += debitBase;
+        totalCreditBase += creditBase;
+
+        preparedLines.add({
+          'account_id': accountId,
+          'currency_code': currencyCode,
+          'exchange_rate': rate,
+          'debit': debit,
+          'credit': credit,
+          'debit_base': debitBase,
+          'credit_base': creditBase,
           'description': line['description'] ?? description,
         });
       }
-      await txn.insert('audit_log', {'company_id': companyId, 'action': 'ترحيل قيد يومية', 'table_name': 'journal_entries', 'record_id': entryId, 'details': entryNo, 'created_at': DateTime.now().toIso8601String()});
+
+      if ((totalDebitBase - totalCreditBase).abs() > 0.000001) {
+        throw Exception(
+          'القيد غير متوازن بالعملة الأساسية: '
+          'المدين $totalDebitBase والدائن $totalCreditBase',
+        );
+      }
+
+      final count = Sqflite.firstIntValue(
+            await txn.rawQuery(
+              'SELECT COUNT(*) FROM journal_entries WHERE company_id = ?',
+              [companyId],
+            ),
+          ) ??
+          0;
+
+      final entryNo = 'JV-${(count + 1).toString().padLeft(6, '0')}';
+
+      final entryId = await txn.insert('journal_entries', {
+        'company_id': companyId,
+        'entry_no': entryNo,
+        'entry_date': date,
+        'description': description,
+        'status': 'draft',
+        'created_at': DateTime.now().toIso8601String(),
+      });
+
+      for (final line in preparedLines) {
+        await txn.insert('journal_lines', {
+          'journal_entry_id': entryId,
+          ...line,
+        });
+      }
+
+      await txn.insert('audit_log', {
+        'company_id': companyId,
+        'action': 'إنشاء قيد يومية - مسودة',
+        'table_name': 'journal_entries',
+        'record_id': entryId,
+        'details': entryNo,
+        'created_at': DateTime.now().toIso8601String(),
+      });
+
       return entryId;
     });
   }
