@@ -1,3 +1,6 @@
+import 'dart:convert';
+import 'dart:math';
+import 'package:cryptography/cryptography.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
@@ -20,7 +23,10 @@ class AppDatabase {
       onConfigure: (db) async {
         await db.execute('PRAGMA foreign_keys = ON');
       },
-      onCreate: _createSchema,
+      onCreate: (db, version) async {
+        await _createSchema(db, version);
+        await _createAuthTables(db);
+      },
       onUpgrade: (db, oldVersion, newVersion) async {
         if (oldVersion < 2) {
           await db.execute('CREATE INDEX IF NOT EXISTS idx_parties_company ON parties(company_id)');
@@ -41,6 +47,7 @@ class AppDatabase {
             )
           ''');
         }
+        await _createAuthTables(db);
       },
     );
     return _db!;
@@ -238,6 +245,132 @@ class AppDatabase {
     await db.execute(
       'CREATE INDEX idx_journal_lines_entry ON journal_lines(journal_entry_id)',
     );
+    await _createAuthTables(db);
+  }
+
+  Future<void> _createAuthTables(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT NOT NULL UNIQUE,
+        full_name TEXT NOT NULL,
+        password_hash TEXT NOT NULL,
+        password_salt TEXT NOT NULL,
+        role TEXT NOT NULL,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS user_companies (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
+        company_id INTEGER NOT NULL,
+        UNIQUE(user_id, company_id),
+        FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE,
+        FOREIGN KEY(company_id) REFERENCES companies(id) ON DELETE CASCADE
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS permissions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        role TEXT NOT NULL,
+        module TEXT NOT NULL,
+        can_view INTEGER NOT NULL DEFAULT 0,
+        can_add INTEGER NOT NULL DEFAULT 0,
+        can_edit INTEGER NOT NULL DEFAULT 0,
+        can_delete INTEGER NOT NULL DEFAULT 0,
+        can_approve INTEGER NOT NULL DEFAULT 0,
+        can_post INTEGER NOT NULL DEFAULT 0,
+        can_print INTEGER NOT NULL DEFAULT 0,
+        can_export INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(role, module)
+      )
+    ''');
+  }
+
+  final Pbkdf2 _passwordHasher = Pbkdf2(
+    macAlgorithm: Hmac.sha256(),
+    iterations: 100000,
+    bits: 256,
+  );
+
+  Future<String> _hashPassword(String password, String salt) async {
+    final key = await _passwordHasher.deriveKey(
+      secretKey: SecretKey(utf8.encode(password)),
+      nonce: base64Decode(salt),
+    );
+    return base64Encode(await key.extractBytes());
+  }
+
+  Future<int> createFirstAdmin({
+    required String username,
+    required String fullName,
+    required String password,
+  }) async {
+    if (username.trim().isEmpty ||
+        fullName.trim().isEmpty ||
+        password.length < 10) {
+      throw Exception('تحقق من البيانات واجعل كلمة المرور 10 أحرف على الأقل');
+    }
+
+    final db = await database;
+    final salt = base64Encode(
+      List<int>.generate(16, (_) => Random.secure().nextInt(256)),
+    );
+    final hash = await _hashPassword(password, salt);
+
+    return db.transaction((txn) async {
+      final count = Sqflite.firstIntValue(
+        await txn.rawQuery('SELECT COUNT(*) FROM users'),
+      ) ?? 0;
+
+      if (count > 0) {
+        throw Exception('يوجد مستخدم مسجل مسبقاً');
+      }
+
+      return txn.insert('users', {
+        'username': username.trim(),
+        'full_name': fullName.trim(),
+        'password_hash': hash,
+        'password_salt': salt,
+        'role': 'admin',
+        'is_active': 1,
+        'created_at': DateTime.now().toIso8601String(),
+      });
+    });
+  }
+
+  Future<Map<String, Object?>?> login({
+    required String username,
+    required String password,
+  }) async {
+    final db = await database;
+    final rows = await db.query(
+      'users',
+      where: 'username = ? AND is_active = 1',
+      whereArgs: [username.trim()],
+      limit: 1,
+    );
+
+    if (rows.isEmpty) return null;
+
+    final user = rows.first;
+    final hash = await _hashPassword(
+      password,
+      user['password_salt'] as String,
+    );
+
+    if (hash != user['password_hash']) return null;
+
+    return {
+      'id': user['id'],
+      'username': user['username'],
+      'full_name': user['full_name'],
+      'role': user['role'],
+    };
   }
 
   Future<int> createCompany({
